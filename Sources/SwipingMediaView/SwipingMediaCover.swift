@@ -66,7 +66,7 @@ public extension View {
     }
 }
 
-private struct ThumbnailID: Hashable {
+struct ThumbnailID: Hashable {
     let namespace: Namespace.ID
     let index: Int
 }
@@ -102,8 +102,25 @@ private extension EnvironmentValues {
 
 // Resolve the source in its own window at tap and release time. Scrolling
 // the grid doesn't need to publish a new dictionary of frames on every tick.
-private final class ThumbnailLocation: NSObject {
+final class ThumbnailLocation: NSObject {
     weak var view: UIView?
+
+    /// Lazy grids can keep offscreen cells mounted. Check their live position
+    /// only when the viewer changes pages, including any nested scroll views.
+    @MainActor
+    var isVisible: Bool {
+        guard let view = view, let window = view.window, !view.bounds.isEmpty else { return false }
+        var visible = view.convert(view.bounds, to: window).intersection(window.bounds)
+        var ancestor = view.superview
+        while let current = ancestor, !visible.isEmpty {
+            if let scroll = current as? UIScrollView {
+                let viewport = scroll.bounds.inset(by: scroll.adjustedContentInset)
+                visible = visible.intersection(scroll.convert(viewport, to: window))
+            }
+            ancestor = current.superview
+        }
+        return !visible.isEmpty
+    }
 }
 
 private struct ThumbnailAnchor: UIViewRepresentable {
@@ -121,7 +138,7 @@ private struct ThumbnailAnchor: UIViewRepresentable {
     }
 }
 
-private struct Thumbnail: Equatable {
+struct Thumbnail: Equatable {
     let location: ThumbnailLocation
     let image: UIImage?
     let captureIfNeeded: Bool
@@ -157,7 +174,7 @@ private struct Thumbnail: Equatable {
     }
 }
 
-private struct Thumbnails: PreferenceKey {
+struct Thumbnails: PreferenceKey {
     static let defaultValue: [ThumbnailID: Thumbnail] = [:]
 
     static func reduce(value: inout [ThumbnailID: Thumbnail], nextValue: () -> [ThumbnailID: Thumbnail]) {

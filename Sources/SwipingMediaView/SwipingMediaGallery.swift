@@ -11,6 +11,7 @@ public struct SwipingMediaGallery<Content: View>: View {
     @Namespace private var namespace
     @State private var localIndex = 0
     @State private var localPresentation = false
+    @State private var sources: [ThumbnailID: Thumbnail] = [:]
 
     public init(items: [SwipingMediaItem],
                 @ViewBuilder content: @escaping ([SwipingMediaThumbnail]) -> Content) {
@@ -28,10 +29,11 @@ public struct SwipingMediaGallery<Content: View>: View {
 
         ScrollViewReader { proxy in
             content(thumbnails)
+                .onPreferenceChange(Thumbnails.self) { sources = $0 }
                 .onChange(of: index.wrappedValue) { newIndex in
                     guard items.indices.contains(newIndex) else { return }
-                    if presented.wrappedValue {
-                        // Reveal an offscreen return target without recentering visible cells.
+                    let id = ThumbnailID(namespace: namespace, index: newIndex)
+                    if presented.wrappedValue && sources[id]?.location.isVisible != true {
                         proxy.scrollTo(newIndex)
                     }
                     selectionChanged?(newIndex)
