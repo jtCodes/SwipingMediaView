@@ -143,6 +143,59 @@ to observe or control the viewer.
 To open a specific item programmatically, supply both bindings, set `index` to
 a valid item index, then set `showGallery` to `true`.
 
+## Customize the viewer overlay
+
+Add `.swipingMediaOverlay` to `SwipingMediaGallery` or after `.swipingMediaCover`
+to replace the photo and GIF controls. One overlay stays in place as you swipe.
+Tap the media to show or hide it. Videos keep their playback controls.
+
+```swift
+SwipingMediaGallery(items: items) { thumbnails in
+    ScrollView(.horizontal) {
+        HStack {
+            ForEach(thumbnails) { thumbnail in
+                thumbnail.frame(width: 100, height: 100).cornerRadius(12)
+            }
+        }
+    }
+}
+.swipingMediaOverlay { page in
+    VStack {
+        HStack {
+            Button("Done", action: page.dismiss)
+            Spacer()
+            Text("\(page.index + 1) of \(page.count)")
+            Spacer()
+            page.downloadButton.frame(width: 44, height: 44)
+        }
+        Spacer()
+        Text(page.item.title)
+    }
+    .foregroundColor(.white)
+    .padding(.horizontal, 16)
+}
+```
+
+`page.downloadButton` includes the spinner and animated checkmark. It appears
+for items with `shouldShowDownloadButton: true`. To design your own button,
+replace it with the following inside the overlay.
+
+```swift
+if page.canDownload {
+    Button(action: page.download) {
+        if page.isDownloading {
+            ProgressView()
+        } else {
+            Text(page.isDownloaded ? "Saved" : "Save")
+        }
+    }
+    .disabled(page.isDownloading || page.isDownloaded)
+}
+```
+
+Both options handle Photos permission and save errors. `isDownloaded` is true
+only during the brief success confirmation.
+
 ## Lower-level APIs
 
 If your app already owns selection and presentation, use `.swipingMediaCover`

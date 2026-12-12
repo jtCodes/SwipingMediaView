@@ -51,6 +51,7 @@ public extension View {
         fullScreenCover(isPresented: isPresented) {
             SwipingMediaView(mediaItems: mediaItems, isPresented: isPresented,
                              currentIndex: currentIndex, startingIndex: currentIndex.wrappedValue)
+                .modifier(MediaOverlayHost())
                 .background(BackgroundCleanerView())
                 .ignoresSafeArea()
         }
@@ -243,6 +244,7 @@ private struct ZoomGallery: ViewModifier {
                                  releaseVelocity = velocity
                                  isPresented = false
                              })
+                .modifier(MediaOverlayHost())
                 .frame(width: bounds.width, height: bounds.height)
                 .scaleEffect(visible ? 1 : scale)
                 .offset(x: visible ? 0 : target.midX - bounds.midX,

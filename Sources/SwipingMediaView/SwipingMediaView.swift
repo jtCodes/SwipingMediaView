@@ -69,7 +69,7 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
 
         public init(_ parent: SwipingMediaView) {
             self.parent = parent
-            self.controls = PagerControls(index: parent.startingIndex)
+            self.controls = PagerControls(index: parent.startingIndex, count: parent.pageCount)
         }
 
         // The coordinator survives SwiftUI updates. Only build pages UIKit requests.
@@ -120,6 +120,7 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
         pageViewController.view.frame = UIScreen.main.bounds
         pageViewController.view.backgroundColor = .clear
         context.coordinator.controls.pager = pageViewController
+        context.coordinator.controls.customOverlay = context.environment.mediaOverlayState
         
         // add the initial pageview item
         if (0..<pageCount).contains(startingIndex) {
@@ -155,13 +156,16 @@ private extension EnvironmentValues {
 @MainActor
 fileprivate final class PagerControls {
     weak var pager: UIPageViewController?
+    weak var customOverlay: MediaOverlayState?
+    private let count: Int
     private weak var host: UIHostingController<SwipingMediaItemViewControlsView>?
     private var items: [Int: (item: SwipingMediaItem, presented: Binding<Bool>)] = [:]
     private var selected: Int
     private var visible = false
 
-    init(index: Int) {
+    init(index: Int, count: Int) {
         selected = index
+        self.count = count
     }
 
     func register(_ item: SwipingMediaItem, presented: Binding<Bool>, at index: Int) {
@@ -173,24 +177,33 @@ fileprivate final class PagerControls {
         selected = index
         if items[index]?.item.type == .video { visible = false }
         if visible { updateHeader() }
-        host?.view.alpha = visible && items[index] != nil ? 1 : 0
+        setOpacity(visible && items[index] != nil ? 1 : 0)
     }
 
     func toggle(at index: Int) {
         guard index == selected else { return }
         visible.toggle()
         if visible { updateHeader() }
-        UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
-            self.host?.view.alpha = self.visible ? 1 : 0
-        }
+        setOpacity(visible ? 1 : 0, animated: true)
     }
 
     func setDragProgress(_ progress: CGFloat, at index: Int) {
         guard visible, index == selected else { return }
-        if progress == 0 {
-            UIView.animate(withDuration: 0.2) { self.host?.view.alpha = 1 }
+        setOpacity(max(0, min(1, (1 - progress) * 1.2)), animated: progress == 0)
+    }
+
+    private func setOpacity(_ opacity: CGFloat, animated: Bool = false) {
+        if let customOverlay = customOverlay {
+            guard customOverlay.opacity != opacity else { return }
+            withAnimation(animated ? .easeInOut(duration: 0.2) : nil) {
+                customOverlay.opacity = opacity
+            }
+        } else if animated {
+            UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                self.host?.view.alpha = opacity
+            }
         } else {
-            host?.view.alpha = max(0, min(1, (1 - progress) * 1.2))
+            host?.view.alpha = opacity
         }
     }
 
@@ -198,6 +211,11 @@ fileprivate final class PagerControls {
         guard let pager = pager, let entry = items[selected], entry.item.type != .video else { return }
         var header = SwipingMediaItemViewControlsView(mediaItem: entry.item, isPresented: entry.presented)
         header.pageIndex = selected
+        header.pageCount = count
+        if let customOverlay = customOverlay {
+            customOverlay.controls = header
+            return
+        }
         header.headerOnly = true
         if let host = host {
             host.rootView = header
@@ -468,12 +486,40 @@ private extension View {
     }
 }
 
+public extension SwipingMediaOverlayContext {
+    /// The built-in download control, including progress and the animated checkmark.
+    /// Renders nothing for items that don't enable downloads.
+    @MainActor @ViewBuilder
+    var downloadButton: some View {
+        if canDownload {
+            Button(action: download) {
+                ZStack {
+                    DownloadIcon(progress: isDownloaded ? 1 : 0)
+                        .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                        .frame(width: 22, height: 22)
+                        .opacity(isDownloading ? 0 : 1)
+                    if isDownloading { ProgressView().progressViewStyle(CircularProgressViewStyle(tint: .white)) }
+                }
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PlainButtonStyle())
+            .foregroundColor(.white)
+            .viewerActionGlass()
+            .accessibilityLabel(isDownloaded ? Text("Saved to Photos") : isDownloading ? Text("Saving to Photos") : Text("Save to Photos"))
+            .disabled(isDownloading || isDownloaded)
+        }
+    }
+}
+
 public struct SwipingMediaItemViewControlsView: View {
+    @Environment(\.mediaOverlayBuilder) private var overlayBuilder
     @Environment(\.safeAreaInsets) private var safeAreaInsets
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     fileprivate var headerOnly = false
     fileprivate var pageIndex = 0
+    fileprivate var pageCount = 1
     var mediaItem: SwipingMediaItem
     @Binding var isPresented: Bool
     @State private var savingPages: Set<Int> = []
@@ -488,7 +534,8 @@ public struct SwipingMediaItemViewControlsView: View {
     
     private func download() {
         let index = pageIndex
-        guard !confirmingPages.contains(index), !savingPages.contains(index) else { return }
+        guard mediaItem.canDownload,
+              !confirmingPages.contains(index), !savingPages.contains(index) else { return }
         savingPages.insert(index)
         Task { @MainActor [mediaItem] in
             do {
@@ -539,14 +586,28 @@ public struct SwipingMediaItemViewControlsView: View {
     }
 
     public var body: some View {
+        let page = SwipingMediaOverlayContext(
+            item: mediaItem, index: pageIndex, count: pageCount,
+            dismiss: { isPresented = false }, download: download,
+            isDownloading: savingPages.contains(pageIndex),
+            isDownloaded: confirmingPages.contains(pageIndex)
+        )
+        Group {
+            if let overlayBuilder = overlayBuilder {
+                overlayBuilder(page).padding(safeAreaInsets)
+            } else {
+                defaultControls(page)
+            }
+        }
+        .alert(item: $saveError, content: saveAlert)
+    }
+
+    @MainActor
+    private func defaultControls(_ page: SwipingMediaOverlayContext) -> some View {
         let actionSize: CGFloat = 44
-        let saving = savingPages.contains(pageIndex)
-        let saved = confirmingPages.contains(pageIndex)
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Button {
-                    isPresented = false
-                } label: {
+                Button(action: page.dismiss) {
                     closeIcon
                         .frame(width: actionSize, height: actionSize)
                         .contentShape(Rectangle())
@@ -561,22 +622,7 @@ public struct SwipingMediaItemViewControlsView: View {
 
                 // Reserve the same space even when this page has no download action.
                 ZStack {
-                    if mediaItem.shouldShowDownloadButton && mediaItem.type != .video {
-                        Button(action: download) {
-                            ZStack {
-                                DownloadIcon(progress: saved ? 1 : 0)
-                                    .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-                                    .frame(width: 22, height: 22)
-                                    .opacity(saving ? 0 : 1)
-                                if saving { ProgressView().progressViewStyle(CircularProgressViewStyle(tint: .white)) }
-                            }
-                            .frame(width: actionSize, height: actionSize)
-                            .contentShape(Rectangle())
-                        }
-                        .viewerActionGlass()
-                        .accessibilityLabel(saved ? Text("Saved to Photos") : saving ? Text("Saving to Photos") : Text("Save to Photos"))
-                        .disabled(saving || saved)
-                    }
+                    page.downloadButton
                 }
                 .frame(width: actionSize, height: actionSize)
             }
@@ -602,7 +648,6 @@ public struct SwipingMediaItemViewControlsView: View {
             )
             if !headerOnly { Spacer() }
         }
-        .alert(item: $saveError, content: saveAlert)
     }
 }
 
