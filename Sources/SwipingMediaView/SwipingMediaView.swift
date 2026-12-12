@@ -8,7 +8,7 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
     public typealias UIViewControllerType = UIPageViewController
     @Binding var currentIndex: Int
     private let pageCount: Int
-    private let makePage: (Int) -> UIViewController
+    private let makePage: (Int) -> AnyView
     var startingIndex: Int = 0
     
     @available(*, deprecated, message: "You can now init with just mediaItems: [SwipingMediaItem] or <V: View>(views: [V]")
@@ -17,7 +17,7 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
                 startingIndex: Int = 0) {
         self._currentIndex = currentIndex
         self.pageCount = controllers.count
-        self.makePage = { UIHostingController(rootView: controllers[$0]) }
+        self.makePage = { controllers[$0] }
         self.startingIndex = startingIndex
     }
     
@@ -26,7 +26,7 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
                          startingIndex: Int = 0) {
         self._currentIndex = currentIndex
         self.pageCount = views.count
-        self.makePage = { UIHostingController(rootView: AnyView(views[$0])) }
+        self.makePage = { AnyView(views[$0]) }
         self.startingIndex = startingIndex
     }
     
@@ -51,7 +51,7 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
             var view = SwipingMediaItemView(mediaItem: mediaItems[index], isPresented: isPresented)
             view.previewImage = previewImage(index)
             view.onZoomDismiss = onZoomDismiss
-            return UIHostingController(rootView: AnyView(view))
+            return AnyView(view)
         }
         self.startingIndex = startingIndex
     }
@@ -61,18 +61,23 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
         return Coordinator(self)
     }
     
+    @MainActor
     public class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
         let parent: SwipingMediaView
         private var pages: [Int: UIViewController] = [:]
+        fileprivate let controls: PagerControls
 
         public init(_ parent: SwipingMediaView) {
             self.parent = parent
+            self.controls = PagerControls(index: parent.startingIndex)
         }
 
         // The coordinator survives SwiftUI updates. Only build pages UIKit requests.
         func controller(at index: Int) -> UIViewController {
             if let cached = pages[index] { return cached }
-            let page = parent.makePage(index)
+            let context = MediaPageContext(index: index, controls: controls)
+            let page = UIHostingController(rootView: parent.makePage(index)
+                .environment(\.mediaPageContext, context))
             page.view.backgroundColor = .clear
             pages[index] = page
             return page
@@ -100,6 +105,7 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
                                        transitionCompleted completed: Bool) {
             guard completed, let page = pageViewController.viewControllers?.first,
                   let index = index(of: page) else { return }
+            controls.select(index)
             parent.currentIndex = index
         }
     }
@@ -113,6 +119,7 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
         pageViewController.delegate = context.coordinator
         pageViewController.view.frame = UIScreen.main.bounds
         pageViewController.view.backgroundColor = .clear
+        context.coordinator.controls.pager = pageViewController
         
         // add the initial pageview item
         if (0..<pageCount).contains(startingIndex) {
@@ -128,9 +135,92 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
     }
 }
 
-class SwipingMediaViewSettings: ObservableObject {
-    static let shared: SwipingMediaViewSettings = SwipingMediaViewSettings()
-    @Published var isControlsVisible: Bool = false
+private struct MediaPageContext {
+    let index: Int
+    let controls: PagerControls
+}
+
+private struct MediaPageKey: EnvironmentKey {
+    static let defaultValue: MediaPageContext? = nil
+}
+
+private extension EnvironmentValues {
+    var mediaPageContext: MediaPageContext? {
+        get { self[MediaPageKey.self] }
+        set { self[MediaPageKey.self] = newValue }
+    }
+}
+
+/// One header per pager, outside the horizontally scrolling pages.
+@MainActor
+fileprivate final class PagerControls {
+    weak var pager: UIPageViewController?
+    private weak var host: UIHostingController<SwipingMediaItemViewControlsView>?
+    private var items: [Int: (item: SwipingMediaItem, presented: Binding<Bool>)] = [:]
+    private var selected: Int
+    private var visible = false
+
+    init(index: Int) {
+        selected = index
+    }
+
+    func register(_ item: SwipingMediaItem, presented: Binding<Bool>, at index: Int) {
+        items[index] = (item, presented)
+        if index == selected && visible { select(index) }
+    }
+
+    func select(_ index: Int) {
+        selected = index
+        if items[index]?.item.type == .video { visible = false }
+        if visible { updateHeader() }
+        host?.view.alpha = visible && items[index] != nil ? 1 : 0
+    }
+
+    func toggle(at index: Int) {
+        guard index == selected else { return }
+        visible.toggle()
+        if visible { updateHeader() }
+        UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+            self.host?.view.alpha = self.visible ? 1 : 0
+        }
+    }
+
+    func setDragProgress(_ progress: CGFloat, at index: Int) {
+        guard visible, index == selected else { return }
+        if progress == 0 {
+            UIView.animate(withDuration: 0.2) { self.host?.view.alpha = 1 }
+        } else {
+            host?.view.alpha = max(0, min(1, (1 - progress) * 1.2))
+        }
+    }
+
+    private func updateHeader() {
+        guard let pager = pager, let entry = items[selected], entry.item.type != .video else { return }
+        var header = SwipingMediaItemViewControlsView(mediaItem: entry.item, isPresented: entry.presented)
+        header.pageIndex = selected
+        header.headerOnly = true
+        if let host = host {
+            host.rootView = header
+            host.view.invalidateIntrinsicContentSize()
+            pager.view.bringSubviewToFront(host.view)
+            return
+        }
+        let host = UIHostingController(rootView: header, ignoreSafeArea: true)
+        host.view.backgroundColor = .clear
+        host.view.clipsToBounds = false
+        host.view.alpha = 0
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        if #available(iOS 16.0, *) { host.sizingOptions = .intrinsicContentSize }
+        pager.addChild(host)
+        pager.view.addSubview(host.view)
+        NSLayoutConstraint.activate([
+            host.view.topAnchor.constraint(equalTo: pager.view.topAnchor),
+            host.view.leadingAnchor.constraint(equalTo: pager.view.leadingAnchor),
+            host.view.trailingAnchor.constraint(equalTo: pager.view.trailingAnchor)
+        ])
+        host.didMove(toParent: pager)
+        self.host = host
+    }
 }
 
 public enum SwipingMediaItemFormatType {
@@ -194,7 +284,8 @@ public struct SwipingMediaItem {
 }
 
 public struct SwipingMediaItemView: View {
-    @ObservedObject var swipingMediaViewSettings: SwipingMediaViewSettings = SwipingMediaViewSettings.shared
+    @Environment(\.mediaPageContext) private var page
+    @State private var standaloneControlsVisible = false
     
     @State var yOffset: CGFloat = 0
     @State var isPlaying: Bool = true
@@ -275,31 +366,38 @@ public struct SwipingMediaItemView: View {
                         .isMuted(false)
                 }
             }
-                          .if(mediaItem.type != .video) { view in
-                              view.simultaneousGesture(
-                                TapGesture().onEnded {
-                                    withAnimation(.spring()) { swipingMediaViewSettings.isControlsVisible.toggle() }
-                                }
-                              )
-                          }
-            
-            if (swipingMediaViewSettings.isControlsVisible == true) {
-                SwipingMediaItemViewControlsView(mediaItem: mediaItem,
-                                                 isPresented: $isPresented)
-                .opacity((1 - yOffset) * 1.2)
+            .if(mediaItem.type != .video) { view in
+                view.simultaneousGesture(TapGesture().onEnded {
+                    if let page = page {
+                        page.controls.toggle(at: page.index)
+                    } else {
+                        withAnimation(.spring()) { standaloneControlsVisible.toggle() }
+                    }
+                })
+            }
+
+            if page == nil {
+                SwipingMediaItemViewControlsView(mediaItem: mediaItem, isPresented: $isPresented)
+                    .opacity(standaloneControlsVisible ? (1 - yOffset) * 1.2 : 0)
+                    .allowsHitTesting(standaloneControlsVisible)
+                    .accessibilityHidden(!standaloneControlsVisible)
             }
         }
-        .onChange(of: isPresented) { newValue in
-            if (isPresented == false) {
-                swipingMediaViewSettings.isControlsVisible = false
+        .onAppear {
+            if let page = page {
+                page.controls.register(mediaItem, presented: $isPresented, at: page.index)
             }
+        }
+        .onChange(of: yOffset) { progress in
+            if let page = page {
+                page.controls.setDragProgress(progress, at: page.index)
+            }
+        }
+        .onChange(of: isPresented) { presented in
+            if !presented { standaloneControlsVisible = false }
         }
         .onDidAppear {
-            if (mediaItem.type == .video) {
-                swipingMediaViewSettings.isControlsVisible = false
-                isPlaying = true
-            }
-            print("item did apear", mediaItem.type)
+            if mediaItem.type == .video { isPlaying = true }
         }
         .onWillDisappear{
             if (mediaItem.type == .video) {
@@ -326,12 +424,45 @@ private struct DelayedLoadingIndicator: View {
     }
 }
 
+// Keep the tray fixed while the arrowhead becomes a checkmark.
+private struct DownloadIcon: Shape {
+    var progress: CGFloat
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: 2, y: 12))
+        path.addLine(to: CGPoint(x: 2, y: 17))
+        path.addQuadCurve(to: CGPoint(x: 5, y: 20), control: CGPoint(x: 2, y: 20))
+        path.addLine(to: CGPoint(x: 17, y: 20))
+        path.addQuadCurve(to: CGPoint(x: 20, y: 17), control: CGPoint(x: 20, y: 20))
+        path.addLine(to: CGPoint(x: 20, y: 12))
+
+        let tip = CGPoint(x: 11 - 2 * progress, y: 14 - progress)
+        path.move(to: CGPoint(x: tip.x, y: 2 + 11 * progress))
+        path.addLine(to: tip)
+        path.move(to: CGPoint(x: 6 - 1.5 * progress, y: 9 - 0.5 * progress))
+        path.addLine(to: tip)
+        path.addLine(to: CGPoint(x: 16 + 1.5 * progress, y: 9 - 5 * progress))
+        return path.applying(CGAffineTransform(scaleX: rect.width / 22, y: rect.height / 22))
+    }
+}
+
 public struct SwipingMediaItemViewControlsView: View {
     @Environment(\.safeAreaInsets) private var safeAreaInsets
-    var swipingMediaViewSettings: SwipingMediaViewSettings = SwipingMediaViewSettings.shared
+    @Environment(\.openURL) private var openURL
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    fileprivate var headerOnly = false
+    fileprivate var pageIndex = 0
     var mediaItem: SwipingMediaItem
     @Binding var isPresented: Bool
-    @State var isImageSaved: Bool = false
+    @State private var savingPages: Set<Int> = []
+    @State private var confirmingPages: Set<Int> = []
+    @State private var saveError: PhotoSaveError?
     
     public init(mediaItem: SwipingMediaItem,
                 isPresented: Binding<Bool>) {
@@ -339,57 +470,92 @@ public struct SwipingMediaItemViewControlsView: View {
         self._isPresented = isPresented
     }
     
-    private func save(_ image: UIImage) {
-        let imageSaver = ImageSaver()
-        imageSaver.successHandler = { isImageSaved = true }
-        imageSaver.writeToPhotoAlbum(image: image)
+    private func download() {
+        let index = pageIndex
+        guard !confirmingPages.contains(index), !savingPages.contains(index) else { return }
+        savingPages.insert(index)
+        Task { @MainActor [mediaItem] in
+            do {
+                try await PhotoLibrarySaver.save(mediaItem)
+                let morph: Animation? = reduceMotion ? nil : .easeInOut(duration: 0.25)
+                savingPages.remove(index)
+                withAnimation(morph) { _ = confirmingPages.insert(index) }
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                UIAccessibility.post(notification: .announcement, argument: "Saved to Photos")
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                withAnimation(morph) { _ = confirmingPages.remove(index) }
+            } catch {
+                savingPages.remove(index)
+                saveError = error as? PhotoSaveError ?? .save
+            }
+        }
+    }
+
+    private func saveAlert(_ error: PhotoSaveError) -> Alert {
+        switch error {
+        case .denied, .restricted:
+            return Alert(
+                title: Text("Photos Access Required"),
+                message: error == .restricted
+                    ? Text("This device restricts access to Photos. Screen Time or device management may prevent changes.")
+                    : Text("In Settings, tap Photos and allow this app to add photos. Then try saving again."),
+                primaryButton: .default(Text("Open Settings")) {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                },
+                secondaryButton: .cancel()
+            )
+        case .missingUsageDescription:
+            return Alert(title: Text("Saving Unavailable"), message: Text("This app isn’t configured to save to Photos."))
+        case .download:
+            return Alert(title: Text("Couldn’t Download Image"), message: Text("Check your connection and try again."))
+        case .save:
+            return Alert(title: Text("Couldn’t Save to Photos"), message: Text("Please try again."))
+        }
     }
 
     public var body: some View {
-        VStack() {
-            HStack(alignment: .center) {
-                HStack(alignment: .center) {
-                    Button {
-                        swipingMediaViewSettings.isControlsVisible = false
-                        isPresented = false
-                    } label: {
-                        Image(systemName: "x.circle.fill")
-                            .font(.system(size: 24))
-                            .padding(5)
-                    }
-                    .frame(width: 25, height: 25, alignment: .center)
-                    Spacer()
-                    Text(mediaItem.title)
-                        .lineLimit(nil)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity)
-                    Spacer()
-                    if (mediaItem.shouldShowDownloadButton == true && mediaItem.type != .video) {
-                        Button {
-                            if mediaItem.type == .image, let image = mediaItem.image {
-                                save(image)
-                            } else {
-                                SDWebImageManager.shared.loadImage(
-                                    with: mediaItem.url,
-                                    options: .continueInBackground,
-                                    progress: nil
-                                ) { image, _, _, _, finished, _ in
-                                    if finished, let image = image { save(image) }
-                                }
+        let actionSize: CGFloat = 44
+        let saving = savingPages.contains(pageIndex)
+        let saved = confirmingPages.contains(pageIndex)
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    isPresented = false
+                } label: {
+                    Image(systemName: "x.circle.fill")
+                        .font(.system(size: 24))
+                        .frame(width: actionSize, height: actionSize)
+                        .contentShape(Rectangle())
+                }
+
+                Text(mediaItem.title)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+
+                // Reserve the same space even when this page has no download action.
+                ZStack {
+                    if mediaItem.shouldShowDownloadButton && mediaItem.type != .video {
+                        Button(action: download) {
+                            ZStack {
+                                DownloadIcon(progress: saved ? 1 : 0)
+                                    .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                                    .frame(width: 22, height: 22)
+                                    .opacity(saving ? 0 : 1)
+                                if saving { ProgressView().progressViewStyle(CircularProgressViewStyle(tint: .white)) }
                             }
-                        } label: {
-                            Image(systemName: isImageSaved ? "tray.and.arrow.down.fill" : "tray.and.arrow.down")
-                                .font(.system(size: 18))
-                                .padding(5)
+                            .frame(width: actionSize, height: actionSize)
+                            .contentShape(Rectangle())
                         }
+                        .accessibilityLabel(saved ? Text("Saved to Photos") : saving ? Text("Saving to Photos") : Text("Save to Photos"))
+                        .disabled(saving || saved)
                     }
                 }
-                .padding(.leading, 15)
-                .padding(.trailing, 15)
-                .padding(.top, safeAreaInsets.top)
-                .padding(.bottom, 15)
+                .frame(width: actionSize, height: actionSize)
             }
-            .frame(maxWidth: .infinity)
+            .frame(height: actionSize)
+            .padding(.horizontal, 6)
+            .padding(.top, safeAreaInsets.top)
             .buttonStyle(PlainButtonStyle())
             .foregroundColor(.white)
             .background(
@@ -406,8 +572,9 @@ public struct SwipingMediaItemViewControlsView: View {
                 .padding(.bottom, -72)
                 .allowsHitTesting(false)
             )
-            Spacer()
+            if !headerOnly { Spacer() }
         }
+        .alert(item: $saveError, content: saveAlert)
     }
 }
 
@@ -627,23 +794,6 @@ public struct BackgroundCleanerView: UIViewRepresentable {
     }
     
     public func updateUIView(_ uiView: UIView, context: Context) {}
-}
-
-class ImageSaver: NSObject {
-    var successHandler: (() -> Void)?
-    var errorHandler: ((Error) -> Void)?
-    
-    func writeToPhotoAlbum(image: UIImage) {
-        UIImageWriteToSavedPhotosAlbum(image, self, #selector(saveCompleted), nil)
-    }
-    
-    @objc func saveCompleted(_ image: UIImage, didFinishSavingWithError error: Error?, contextInfo: UnsafeRawPointer) {
-        if let error = error {
-            errorHandler?(error)
-        } else {
-            successHandler?()
-        }
-    }
 }
 
 func verifyUrl (urlString: String?) -> Bool {

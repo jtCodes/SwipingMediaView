@@ -48,9 +48,7 @@ public extension View {
 
     private func standardGallery(_ mediaItems: [SwipingMediaItem],
                                  isPresented: Binding<Bool>, currentIndex: Binding<Int>) -> some View {
-        fullScreenCover(isPresented: isPresented, onDismiss: {
-            SwipingMediaViewSettings.shared.isControlsVisible = false
-        }) {
+        fullScreenCover(isPresented: isPresented) {
             SwipingMediaView(mediaItems: mediaItems, isPresented: isPresented,
                              currentIndex: currentIndex, startingIndex: currentIndex.wrappedValue)
                 .background(BackgroundCleanerView())
@@ -202,10 +200,7 @@ private struct ZoomGallery: ViewModifier {
             .onChange(of: currentIndex) { _, _ in
                 if showingCover && isPresented { prepareThumbnail() }
             }
-            .fullScreenCover(isPresented: $showingCover, onDismiss: {
-                guard !isPresented else { return }
-                SwipingMediaViewSettings.shared.isControlsVisible = false
-            }) {
+            .fullScreenCover(isPresented: $showingCover) {
                 gallery
                     .presentationBackground(.clear)
                     .interactiveDismissDisabled()

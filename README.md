@@ -103,6 +103,10 @@ playback uses the URL.
 
 If you enable the save button, add `NSPhotoLibraryAddUsageDescription` to your
 app's `Info.plist` with a message explaining why the app saves photos.
+The viewer requests add-only access on the first save. It shows a spinner while
+saving. Once Photos confirms the save, the download arrow briefly turns into
+a checkmark and then returns. If access is denied,
+the viewer offers an **Open Settings** button. After allowing access, tap save again.
 
 ## Use your own thumbnail view
 
