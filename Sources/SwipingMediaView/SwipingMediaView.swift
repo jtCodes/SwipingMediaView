@@ -452,6 +452,22 @@ private struct DownloadIcon: Shape {
     }
 }
 
+private extension View {
+    @ViewBuilder
+    func viewerActionGlass() -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular.interactive(), in: Circle())
+                .environment(\.colorScheme, .dark)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
+}
+
 public struct SwipingMediaItemViewControlsView: View {
     @Environment(\.safeAreaInsets) private var safeAreaInsets
     @Environment(\.openURL) private var openURL
@@ -513,6 +529,15 @@ public struct SwipingMediaItemViewControlsView: View {
         }
     }
 
+    private var closeIcon: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            return Image(systemName: "xmark").font(.system(size: 17, weight: .semibold))
+        }
+        #endif
+        return Image(systemName: "x.circle.fill").font(.system(size: 24))
+    }
+
     public var body: some View {
         let actionSize: CGFloat = 44
         let saving = savingPages.contains(pageIndex)
@@ -522,11 +547,12 @@ public struct SwipingMediaItemViewControlsView: View {
                 Button {
                     isPresented = false
                 } label: {
-                    Image(systemName: "x.circle.fill")
-                        .font(.system(size: 24))
+                    closeIcon
                         .frame(width: actionSize, height: actionSize)
                         .contentShape(Rectangle())
                 }
+                .viewerActionGlass()
+                .accessibilityLabel(Text("Close"))
 
                 Text(mediaItem.title)
                     .lineLimit(2)
@@ -547,6 +573,7 @@ public struct SwipingMediaItemViewControlsView: View {
                             .frame(width: actionSize, height: actionSize)
                             .contentShape(Rectangle())
                         }
+                        .viewerActionGlass()
                         .accessibilityLabel(saved ? Text("Saved to Photos") : saving ? Text("Saving to Photos") : Text("Save to Photos"))
                         .disabled(saving || saved)
                     }
@@ -554,7 +581,8 @@ public struct SwipingMediaItemViewControlsView: View {
                 .frame(width: actionSize, height: actionSize)
             }
             .frame(height: actionSize)
-            .padding(.horizontal, 6)
+            .padding(.leading, safeAreaInsets.leading + 16)
+            .padding(.trailing, safeAreaInsets.trailing + 16)
             .padding(.top, safeAreaInsets.top)
             .buttonStyle(PlainButtonStyle())
             .foregroundColor(.white)
