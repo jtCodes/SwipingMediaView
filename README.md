@@ -80,6 +80,10 @@ selected thumbnail into view after a swipe. Each thumbnail's ID is its index.
 If you assign explicit scroll IDs, use `.id(thumbnail.index)`. Keep the item
 order stable while the viewer is open.
 
+The zoom preview rounds its corners automatically as it approaches the thumbnail.
+Keep your usual SwiftUI styling. For an exact radius on both the thumbnail and
+the preview, you can use `.swipingMediaCornerRadius(12)` in place of `.cornerRadius(12)`.
+
 ## Mix local images, remote photos, GIFs, and videos
 
 Use `SwipingMediaItem` for each entry. Pass a `UIImage` directly for a local
@@ -112,15 +116,15 @@ the viewer offers an **Open Settings** button. After allowing access, tap save a
 ## Use your own thumbnail view
 
 Keep `SwipingMediaGallery` and replace just the cell inside `ForEach`. Apply
-`.swipingMediaThumbnail(thumbnail)` after sizing and clipping your view. The
+`.swipingMediaThumbnail(thumbnail)` after sizing your view. The
 modifier handles taps and captures the visible thumbnail for the transition.
 
 ```swift
 ForEach(thumbnails) { thumbnail in
     MyThumbnailView(item: thumbnail.item)
         .frame(width: 120, height: 90)
-        .cornerRadius(8)
         .swipingMediaThumbnail(thumbnail)
+        .cornerRadius(8)
 }
 ```
 

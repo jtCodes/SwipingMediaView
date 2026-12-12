@@ -1,6 +1,14 @@
 import SwiftUI
 
 public extension View {
+    /// Override automatic zoom rounding with an exact radius for both the
+    /// thumbnail and the transition. Apply after marking the transition source.
+    func swipingMediaCornerRadius(_ radius: CGFloat) -> some View {
+        let radius = max(0, radius)
+        return clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .environment(\.mediaThumbnailRadius, radius)
+    }
+
     /// Tap this view to open the corresponding item in the enclosing swipingMediaCover.
     /// Supply the uncropped image when available, or let the cover capture the thumbnail.
     func swipingMediaThumbnail(_ index: Int, in namespace: Namespace.ID,
@@ -67,11 +75,20 @@ private struct ActiveThumbnail: EnvironmentKey {
     static let defaultValue: ThumbnailID? = nil
 }
 
+private struct MediaThumbnailRadius: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
 private struct OpenMediaThumbnail: EnvironmentKey {
     static let defaultValue: (ThumbnailID) -> Void = { _ in }
 }
 
 private extension EnvironmentValues {
+    var mediaThumbnailRadius: CGFloat? {
+        get { self[MediaThumbnailRadius.self] }
+        set { self[MediaThumbnailRadius.self] = newValue }
+    }
+
     var openMediaThumbnail: (ThumbnailID) -> Void {
         get { self[OpenMediaThumbnail.self] }
         set { self[OpenMediaThumbnail.self] = newValue }
@@ -108,6 +125,7 @@ private struct Thumbnail: Equatable {
     let location: ThumbnailLocation
     let image: UIImage?
     let captureIfNeeded: Bool
+    let cornerRadius: CGFloat?
 
     @MainActor
     var frame: CGRect? {
@@ -153,6 +171,7 @@ private struct ThumbnailSource: ViewModifier {
     let handlesTap: Bool
     @Environment(\.openMediaThumbnail) private var open
     @Environment(\.activeThumbnail) private var active
+    @Environment(\.mediaThumbnailRadius) private var cornerRadius
     @State private var location = ThumbnailLocation()
 
     func body(content: Content) -> some View {
@@ -160,7 +179,8 @@ private struct ThumbnailSource: ViewModifier {
             .opacity(active == id ? 0 : 1)
             .background(ThumbnailAnchor(location: location))
             .preference(key: Thumbnails.self, value: [
-                id: Thumbnail(location: location, image: image, captureIfNeeded: handlesTap)
+                id: Thumbnail(location: location, image: image, captureIfNeeded: handlesTap,
+                              cornerRadius: cornerRadius)
             ])
         if handlesTap {
             Button { open(id) } label: {
@@ -325,16 +345,22 @@ private final class ZoomOverlay: UIView {
     private let photo = UIImageView()
     private let imageSize: CGSize
     private let source: CGRect
+    private let sourceRadius: CGFloat
 
     init?(thumbnail: Thumbnail?, snapshot: UIImage?) {
         guard let thumbnail, let image = thumbnail.image ?? snapshot, let source = thumbnail.frame,
               let window = thumbnail.location.view?.window else { return nil }
         self.source = source
+        // SwiftUI's clip shape isn't exposed to the window-level preview.
+        let shortSide = min(source.width, source.height)
+        let automaticRadius = min(12, shortSide * 0.1)
+        self.sourceRadius = min(thumbnail.cornerRadius ?? automaticRadius, shortSide / 2)
         self.imageSize = image.size
         super.init(frame: window.bounds)
         photo.image = image
         photo.contentMode = .scaleAspectFill
         photo.clipsToBounds = true
+        photo.layer.cornerCurve = .continuous
         addSubview(photo)
         window.addSubview(self)
     }
@@ -357,6 +383,7 @@ private final class ZoomOverlay: UIView {
                           y: bounds.midY - size.height * scale / 2 + offset,
                           width: size.width * scale, height: size.height * scale)
         photo.frame = opening ? source : full
+        photo.layer.cornerRadius = opening ? sourceRadius : 0
 
         // Reparent the drag backdrop without changing its alpha. Two translucent
         // black layers would briefly darken the gallery while the cover exits.
@@ -380,6 +407,7 @@ private final class ZoomOverlay: UIView {
                        options: opening ? .curveEaseInOut : .curveEaseOut) {
             if opening { backdrop.alpha = 1 }
             self.photo.frame = opening ? full : self.source
+            self.photo.layer.cornerRadius = opening ? 0 : self.sourceRadius
         } completion: { _ in
             completion()
         }
