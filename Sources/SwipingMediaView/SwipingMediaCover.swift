@@ -239,6 +239,10 @@ private struct ZoomGallery: ViewModifier {
             let scale = max(target.width / max(1, bounds.width), target.height / max(1, bounds.height))
             SwipingMediaView(mediaItems: mediaItems, isPresented: $isPresented,
                              currentIndex: $currentIndex, startingIndex: currentIndex,
+                             previewImage: { index in
+                                 let id = ThumbnailID(namespace: namespace, index: index)
+                                 return thumbnails[id]?.image ?? (active == id ? snapshot : nil)
+                             },
                              onZoomDismiss: { distance, velocity in
                                  releaseOffset = distance
                                  releaseVelocity = velocity

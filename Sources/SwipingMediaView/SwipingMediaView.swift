@@ -43,11 +43,13 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
          isPresented: Binding<Bool>,
          currentIndex: Binding<Int>,
          startingIndex: Int,
+         previewImage: @escaping (Int) -> UIImage? = { _ in nil },
          onZoomDismiss: ((CGFloat, CGFloat) -> Void)?) {
         self._currentIndex = currentIndex
         self.pageCount = mediaItems.count
         self.makePage = { index in
             var view = SwipingMediaItemView(mediaItem: mediaItems[index], isPresented: isPresented)
+            view.previewImage = previewImage(index)
             view.onZoomDismiss = onZoomDismiss
             return UIHostingController(rootView: AnyView(view))
         }
@@ -199,6 +201,7 @@ public struct SwipingMediaItemView: View {
     @State var isLoadingError: Bool = false
     @Binding var isPresented: Bool
     var mediaItem: SwipingMediaItem
+    var previewImage: UIImage?
     var onZoomDismiss: ((CGFloat, CGFloat) -> Void)?
     
     @available(*, deprecated, message: "shouldShowDownloadButton is now controlled by SwipingMediaItem")
@@ -215,6 +218,23 @@ public struct SwipingMediaItemView: View {
         self._isPresented = isPresented
     }
     
+    // A preview is only a placeholder. The original URL still loads at full resolution.
+    @ViewBuilder
+    private var loadingPlaceholder: some View {
+        if isLoadingError {
+            Text("Error loading image").font(.title)
+        } else if let image = previewImage ?? mediaItem.image ?? cachedThumbnail {
+            Image(uiImage: image).resizable().scaledToFit()
+        } else {
+            DelayedLoadingIndicator()
+        }
+    }
+
+    private var cachedThumbnail: UIImage? {
+        guard let url = mediaItem.thumbnailURL ?? mediaItem.url else { return nil }
+        return ImageCache.default.retrieveImageInMemoryCache(forKey: url.absoluteString)
+    }
+
     public var body: some View {
         ZStack {
             Color.black.opacity(1 - yOffset)
@@ -230,20 +250,7 @@ public struct SwipingMediaItemView: View {
                         } else {
                             KFImage(mediaItem.url)
                                 .cancelOnDisappear(true)
-                                .placeholder {
-                                    VStack {
-                                        if (isLoadingError) {
-                                            Text("Error loading image")
-                                                .font(.title)
-                                        } else {
-                                            Image(systemName: "arrow.2.circlepath.circle")
-                                                .font(.largeTitle)
-                                                .opacity(0.3)
-                                            Text("Loading...")
-                                                .font(.title)
-                                        }
-                                    }
-                                }
+                                .placeholder { loadingPlaceholder }
                                 .onFailure { e in
                                     isLoadingError = true
                                     print("Error \(e)")
@@ -254,20 +261,7 @@ public struct SwipingMediaItemView: View {
                     }
                 } else if mediaItem.type == .gif {
                     AnimatedImage(url: mediaItem.url)
-                        .placeholder() {
-                            VStack {
-                                if (isLoadingError) {
-                                    Text("Error loading image")
-                                        .font(.title)
-                                } else {
-                                    Image(systemName: "arrow.2.circlepath.circle")
-                                        .font(.largeTitle)
-                                        .opacity(0.3)
-                                    Text("Loading...")
-                                        .font(.title)
-                                }
-                            }
-                        }
+                        .placeholder { loadingPlaceholder }
                         .onFailure() {_ in
                             isLoadingError = true
                         }
@@ -316,6 +310,19 @@ public struct SwipingMediaItemView: View {
         .if(mediaItem.type != .video) { view in
             view.ignoresSafeArea(.all)
         }
+    }
+}
+
+private struct DelayedLoadingIndicator: View {
+    @State private var visible = false
+
+    var body: some View {
+        ProgressView()
+            .progressViewStyle(CircularProgressViewStyle(tint: .white))
+            .opacity(visible ? 1 : 0)
+            .onAppear {
+                withAnimation(.easeIn(duration: 0.15).delay(0.3)) { visible = true }
+            }
     }
 }
 
