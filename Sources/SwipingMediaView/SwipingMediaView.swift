@@ -7,7 +7,8 @@ import Kingfisher
 public struct SwipingMediaView: UIViewControllerRepresentable {
     public typealias UIViewControllerType = UIPageViewController
     @Binding var currentIndex: Int
-    var controllers: [UIViewController] = []
+    private let pageCount: Int
+    private let makePage: (Int) -> UIViewController
     var startingIndex: Int = 0
     
     @available(*, deprecated, message: "You can now init with just mediaItems: [SwipingMediaItem] or <V: View>(views: [V]")
@@ -15,7 +16,8 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
                 currentIndex: Binding<Int>,
                 startingIndex: Int = 0) {
         self._currentIndex = currentIndex
-        self.controllers = controllers.map {UIHostingController(rootView: $0)}
+        self.pageCount = controllers.count
+        self.makePage = { UIHostingController(rootView: controllers[$0]) }
         self.startingIndex = startingIndex
     }
     
@@ -23,7 +25,8 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
                          currentIndex: Binding<Int>,
                          startingIndex: Int = 0) {
         self._currentIndex = currentIndex
-        self.controllers = views.map { UIHostingController(rootView: AnyView($0)) }
+        self.pageCount = views.count
+        self.makePage = { UIHostingController(rootView: AnyView(views[$0])) }
         self.startingIndex = startingIndex
     }
     
@@ -31,11 +34,21 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
                 isPresented: Binding<Bool>,
                 currentIndex: Binding<Int>,
                 startingIndex: Int = 0) {
+        self.init(mediaItems: mediaItems, isPresented: isPresented,
+                  currentIndex: currentIndex, startingIndex: startingIndex,
+                  onZoomDismiss: nil)
+    }
+
+    init(mediaItems: [SwipingMediaItem],
+         isPresented: Binding<Bool>,
+         currentIndex: Binding<Int>,
+         startingIndex: Int,
+         onZoomDismiss: ((CGFloat, CGFloat) -> Void)?) {
         self._currentIndex = currentIndex
-        self.controllers = mediaItems.map {
-            print($0.shouldShowDownloadButton)
-            let view = SwipingMediaItemView(mediaItem: $0,
-                                            isPresented: isPresented)
+        self.pageCount = mediaItems.count
+        self.makePage = { index in
+            var view = SwipingMediaItemView(mediaItem: mediaItems[index], isPresented: isPresented)
+            view.onZoomDismiss = onZoomDismiss
             return UIHostingController(rootView: AnyView(view))
         }
         self.startingIndex = startingIndex
@@ -48,54 +61,47 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
     
     public class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
         let parent: SwipingMediaView
-        
+        private var pages: [Int: UIViewController] = [:]
+
         public init(_ parent: SwipingMediaView) {
             self.parent = parent
         }
-        
+
+        // The coordinator survives SwiftUI updates. Only build pages UIKit requests.
+        func controller(at index: Int) -> UIViewController {
+            if let cached = pages[index] { return cached }
+            let page = parent.makePage(index)
+            page.view.backgroundColor = .clear
+            pages[index] = page
+            return page
+        }
+
+        private func index(of controller: UIViewController) -> Int? {
+            pages.first { $0.value === controller }?.key
+        }
+
         public func pageViewController(_ pageViewController: UIPageViewController,
                                        viewControllerBefore viewController: UIViewController) -> UIViewController? {
-            guard let index = self.parent.controllers.firstIndex(of: viewController) else { return nil }
-            if index == 0 {
-                let vc = self.parent.controllers.last
-                vc?.view.frame = UIScreen.main.bounds
-                vc?.view.backgroundColor = .clear
-                return vc
-            }
-            
-            let vc = self.parent.controllers[index - 1]
-            vc.view.frame = UIScreen.main.bounds
-            vc.view.backgroundColor = .clear
-            return vc
+            guard parent.pageCount > 1, let index = index(of: viewController) else { return nil }
+            return controller(at: index == 0 ? parent.pageCount - 1 : index - 1)
         }
-        
+
         public func pageViewController(_ pageViewController: UIPageViewController,
                                        viewControllerAfter viewController: UIViewController) -> UIViewController? {
-            guard let index = self.parent.controllers.firstIndex(of: viewController) else { return nil }
-            if index == self.parent.controllers.count - 1 {
-                let vc = self.parent.controllers.first
-                vc?.view.frame = UIScreen.main.bounds
-                vc?.view.backgroundColor = .clear
-                return vc
-            }
-            
-            let vc = self.parent.controllers[index + 1]
-            vc.view.frame = UIScreen.main.bounds
-            vc.view.backgroundColor = .clear
-            return vc
+            guard parent.pageCount > 1, let index = index(of: viewController) else { return nil }
+            return controller(at: (index + 1) % parent.pageCount)
         }
-        
+
         public func pageViewController(_ pageViewController: UIPageViewController,
                                        didFinishAnimating finished: Bool,
                                        previousViewControllers: [UIViewController],
                                        transitionCompleted completed: Bool) {
-            guard completed else { return }
-            if let viewControllerIndex = parent.controllers.firstIndex(of: pageViewController.viewControllers!.first!) {
-                parent.currentIndex = viewControllerIndex
-            }
+            guard completed, let page = pageViewController.viewControllers?.first,
+                  let index = index(of: page) else { return }
+            parent.currentIndex = index
         }
     }
-    
+
     public func makeUIViewController(context: Context) -> UIPageViewController {
         // setup the pageviewcontroller
         let pageViewController = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal)
@@ -107,10 +113,10 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
         pageViewController.view.backgroundColor = .clear
         
         // add the initial pageview item
-        let vc = controllers[startingIndex]
-        vc.view.frame = UIScreen.main.bounds
-        vc.view.backgroundColor = .clear
-        pageViewController.setViewControllers([vc], direction: .forward, animated: true)
+        if (0..<pageCount).contains(startingIndex) {
+            let vc = context.coordinator.controller(at: startingIndex)
+            pageViewController.setViewControllers([vc], direction: .forward, animated: false)
+        }
         
         return pageViewController
     }
@@ -130,30 +136,59 @@ public enum SwipingMediaItemFormatType {
 }
 
 public struct SwipingMediaItem {
+    /// For photos, a supplied image takes precedence over the URL. For GIFs and
+    /// videos it can serve as a poster while playback still uses the URL.
     public init(
         id: String = "",
         url: String,
         type: SwipingMediaItemFormatType,
+        thumbnailURL: URL? = nil,
         placeHolder: String = "",
         title: String = "",
         description: String = "",
-        shouldShowDownloadButton: Bool = false) {
-            self.id = id
-            self.url = url
-            self.placeHolder = placeHolder
-            self.type = type
-            self.title = title
-            self.description = description
-            self.shouldShowDownloadButton = shouldShowDownloadButton
-        }
-    
-    let id: String
-    let url: String
-    let placeHolder: String
-    let type: SwipingMediaItemFormatType
-    let title: String
-    let description: String
-    let shouldShowDownloadButton: Bool
+        shouldShowDownloadButton: Bool = false,
+        image: UIImage? = nil
+    ) {
+        self.id = id
+        self.url = URL(string: url)
+        self.thumbnailURL = thumbnailURL
+        self.image = image
+        self.placeHolder = placeHolder
+        self.type = type
+        self.title = title
+        self.description = description
+        self.shouldShowDownloadButton = shouldShowDownloadButton
+    }
+
+    /// Display an image that's already in memory, without a URL or image loader.
+    public init(
+        id: String = "",
+        image: UIImage,
+        title: String = "",
+        description: String = "",
+        shouldShowDownloadButton: Bool = false
+    ) {
+        self.id = id
+        self.url = nil
+        self.thumbnailURL = nil
+        self.image = image
+        self.placeHolder = ""
+        self.type = .image
+        self.title = title
+        self.description = description
+        self.shouldShowDownloadButton = shouldShowDownloadButton
+    }
+
+    public let id: String
+    public let url: URL?
+    /// Optional smaller image or movie poster. Full-screen playback uses the original URL.
+    public let thumbnailURL: URL?
+    public let image: UIImage?
+    public let placeHolder: String
+    public let type: SwipingMediaItemFormatType
+    public let title: String
+    public let description: String
+    public let shouldShowDownloadButton: Bool
 }
 
 public struct SwipingMediaItemView: View {
@@ -164,6 +199,7 @@ public struct SwipingMediaItemView: View {
     @State var isLoadingError: Bool = false
     @Binding var isPresented: Bool
     var mediaItem: SwipingMediaItem
+    var onZoomDismiss: ((CGFloat, CGFloat) -> Void)?
     
     @available(*, deprecated, message: "shouldShowDownloadButton is now controlled by SwipingMediaItem")
     public init(mediaItem: SwipingMediaItem,
@@ -181,38 +217,43 @@ public struct SwipingMediaItemView: View {
     
     public var body: some View {
         ZStack {
-            Color.black.opacity((1 - yOffset) * 1.3)
+            Color.black.opacity(1 - yOffset)
                 .ignoresSafeArea(.all)
             DraggableView(yOffset: $yOffset,
-                          isPresented: $isPresented) {
+                          isPresented: $isPresented,
+                          onZoomDismiss: onZoomDismiss) {
                 
                 if mediaItem.type == .image {
                     ZoomableScrollView {
-                        KFImage(URL(string: mediaItem.url))
-                            .cancelOnDisappear(true)
-                            .placeholder {
-                                VStack {
-                                    if (isLoadingError) {
-                                        Text("Error loading image")
-                                            .font(.title)
-                                    } else {
-                                        Image(systemName: "arrow.2.circlepath.circle")
-                                            .font(.largeTitle)
-                                            .opacity(0.3)
-                                        Text("Loading...")
-                                            .font(.title)
+                        if let image = mediaItem.image {
+                            Image(uiImage: image).resizable().scaledToFit()
+                        } else {
+                            KFImage(mediaItem.url)
+                                .cancelOnDisappear(true)
+                                .placeholder {
+                                    VStack {
+                                        if (isLoadingError) {
+                                            Text("Error loading image")
+                                                .font(.title)
+                                        } else {
+                                            Image(systemName: "arrow.2.circlepath.circle")
+                                                .font(.largeTitle)
+                                                .opacity(0.3)
+                                            Text("Loading...")
+                                                .font(.title)
+                                        }
                                     }
                                 }
-                            }
-                            .onFailure { e in
-                                isLoadingError = true
-                                print("Error \(e)")
-                            }
-                            .resizable()
-                            .scaledToFit()
+                                .onFailure { e in
+                                    isLoadingError = true
+                                    print("Error \(e)")
+                                }
+                                .resizable()
+                                .scaledToFit()
+                        }
                     }
                 } else if mediaItem.type == .gif {
-                    AnimatedImage(url: URL(string: mediaItem.url))
+                    AnimatedImage(url: mediaItem.url)
                         .placeholder() {
                             VStack {
                                 if (isLoadingError) {
@@ -232,8 +273,8 @@ public struct SwipingMediaItemView: View {
                         }
                         .resizable()
                         .scaledToFit()
-                } else {
-                    Video(url: URL(string: mediaItem.url)!)
+                } else if let url = mediaItem.url {
+                    Video(url: url)
                         .isPlaying($isPlaying)
                         .loop(.constant(true))
                         .playbackControls(true)
@@ -291,6 +332,12 @@ public struct SwipingMediaItemViewControlsView: View {
         self._isPresented = isPresented
     }
     
+    private func save(_ image: UIImage) {
+        let imageSaver = ImageSaver()
+        imageSaver.successHandler = { isImageSaved = true }
+        imageSaver.writeToPhotoAlbum(image: image)
+    }
+
     public var body: some View {
         VStack() {
             HStack(alignment: .center) {
@@ -313,32 +360,17 @@ public struct SwipingMediaItemViewControlsView: View {
                     Spacer()
                     if (mediaItem.shouldShowDownloadButton == true && mediaItem.type != .video) {
                         Button {
-                            SDWebImageManager.shared.loadImage(
-                                with: URL(string: mediaItem.url),
-                                options: .continueInBackground, // or .highPriority
-                                progress: nil,
-                                completed: {(image, data, error, cacheType, finished, url) in
-                                    
-                                    if let err = error {
-                                        // Do something with the error
-                                        print(err)
-                                        return
-                                    }
-                                    
-                                    guard let img = image else {
-                                        
-                                        // No image handle this error
-                                        return
-                                    }
-                                    
-                                    // Do something with image
-                                    let imageSaver = ImageSaver()
-                                    imageSaver.writeToPhotoAlbum(image: img)
-                                    imageSaver.successHandler = {
-                                        isImageSaved = true
-                                    }
+                            if mediaItem.type == .image, let image = mediaItem.image {
+                                save(image)
+                            } else {
+                                SDWebImageManager.shared.loadImage(
+                                    with: mediaItem.url,
+                                    options: .continueInBackground,
+                                    progress: nil
+                                ) { image, _, _, _, finished, _ in
+                                    if finished, let image = image { save(image) }
                                 }
-                            )
+                            }
                         } label: {
                             Image(systemName: isImageSaved ? "tray.and.arrow.down.fill" : "tray.and.arrow.down")
                                 .foregroundColor(Color.gray)
@@ -416,13 +448,16 @@ struct DraggableView<Content: View>: UIViewRepresentable {
     @Binding var isPresented: Bool
     @Binding var yOffset: CGFloat
     private var content: Content
+    private let onZoomDismiss: ((CGFloat, CGFloat) -> Void)?
     let uiView = UIView()
     
     init(yOffset: Binding<CGFloat>,
          isPresented: Binding<Bool>,
+         onZoomDismiss: ((CGFloat, CGFloat) -> Void)?,
          @ViewBuilder content: () -> Content) {
         self._yOffset = yOffset
         self._isPresented = isPresented
+        self.onZoomDismiss = onZoomDismiss
         self.content = content()
     }
     
@@ -430,12 +465,12 @@ struct DraggableView<Content: View>: UIViewRepresentable {
         let panGesture = UIPanGestureRecognizer(target: context.coordinator,
                                                 action: #selector(context.coordinator.didDrag(gesture:)))
         panGesture.delegate = context.coordinator
-        
+        uiView.addGestureRecognizer(panGesture)
+
         let hostedView = context.coordinator.hostingController.view!
         hostedView.translatesAutoresizingMaskIntoConstraints = true
         hostedView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         hostedView.frame = uiView.bounds
-        uiView.addGestureRecognizer(panGesture)
         uiView.addSubview(hostedView)
         
         return uiView
@@ -468,57 +503,41 @@ struct DraggableView<Content: View>: UIViewRepresentable {
         }
         
         @objc func didDrag(gesture: UIPanGestureRecognizer) {
-            let translation = gesture.translation(in: hostingController.view)
-            
-            if gesture.state == .began {
-                initialCenter = hostingController.view.center
-            }
-            
-            if gesture.state == .changed {
-                hostingController.view.center = CGPoint(x: hostingController.view.center.x,
-                                                        y: hostingController.view.center.y + translation.y)
-                gesture.setTranslation(CGPoint.zero,
-                                       in: self.hostingController.view)
-                parent.yOffset = (hostingController.view.center.y - initialCenter.y / 2) / hostingController.view.frame.height
-            }
-            
-            if gesture.state == .ended {
-                if (hostingController.view.center.y > self.hostingController.view.frame.height * 0.6 ) {
-                    UIView.animate(withDuration: 0.2,
-                                   delay: 0,
-                                   usingSpringWithDamping: 0.75,
-                                   initialSpringVelocity: 3,
-                                   options: .curveEaseInOut,
-                                   animations: { [self] in
-                        hostingController.view.center = CGPoint(x: hostingController.view.center.x,
-                                                                y: self.hostingController.view.frame.height * 2)
-                        parent.yOffset = 1
-                    }) { (completed) in
-                        self.parent.isPresented = false
-                    }
-                } else {
-                    UIView.animate(withDuration: 0.2,
-                                   delay: 0,
-                                   usingSpringWithDamping: 0.75,
-                                   initialSpringVelocity: 3,
-                                   options: .curveEaseInOut,
-                                   animations: { [self] in
-                        hostingController.view.center = CGPoint(x: hostingController.view.center.x,
-                                                                y: self.hostingController.view.frame.height / 2)
-                        parent.yOffset = 0
-                    }) { (completed) in  }
+            guard let container = gesture.view, container.bounds.height > 0 else { return }
+            let media = hostingController.view!
+            let distance = max(0, gesture.translation(in: container).y)
+            let progress = distance / container.bounds.height
+
+            switch gesture.state {
+            case .began:
+                initialCenter = media.center
+            case .changed:
+                media.center.y = initialCenter.y + distance
+                parent.yOffset = min(1, progress * 2)
+            case .ended where progress > 0.1 && parent.onZoomDismiss != nil:
+                // The thumbnail animation continues from the finger's release point.
+                parent.onZoomDismiss?(distance, gesture.velocity(in: container).y)
+            case .ended, .cancelled, .failed:
+                let dismiss = gesture.state == .ended && progress > 0.1
+                let target = dismiss ? container.bounds.height * 2 : initialCenter.y
+                withAnimation(.easeOut(duration: 0.2)) {
+                    parent.yOffset = dismiss ? 1 : 0
                 }
+                UIView.animate(withDuration: 0.2, delay: 0, usingSpringWithDamping: 0.8,
+                               initialSpringVelocity: 0, options: .beginFromCurrentState) {
+                    media.center.y = target
+                } completion: { _ in
+                    if dismiss { self.parent.isPresented = false }
+                }
+            default:
+                break
             }
         }
-        
+
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            if let panGesture = gestureRecognizer as? UIPanGestureRecognizer {
-                let translation = panGesture.translation(in: hostingController.view)
-                return translation.x == 0
-            }
-            else {
-                return false
-            }
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+            let velocity = pan.velocity(in: pan.view)
+            return velocity.y > abs(velocity.x)
         }
     }
 }

@@ -1,0 +1,366 @@
+import SwiftUI
+
+public extension View {
+    /// Tap this view to open the corresponding item in the enclosing swipingMediaCover.
+    /// Supply the uncropped image when available, or let the cover capture the thumbnail.
+    func swipingMediaThumbnail(_ index: Int, in namespace: Namespace.ID,
+                               image: UIImage? = nil) -> some View {
+        modifier(ThumbnailSource(id: ThumbnailID(namespace: namespace, index: index),
+                                 image: image, handlesTap: true))
+    }
+
+    /// Mark a thumbnail with its index in the array passed to `swipingMediaCover`.
+    /// Pass the displayed image to animate its crop from aspect fill to aspect fit.
+    func swipingMediaTransitionSource(index: Int, in namespace: Namespace.ID,
+                                      image: UIImage? = nil) -> some View {
+        modifier(ThumbnailSource(id: ThumbnailID(namespace: namespace, index: index),
+                                 image: image, handlesTap: false))
+    }
+
+    /// Present the selected item full screen. Pass the thumbnails' namespace to enable
+    /// thumbnail zoom on iOS 18+. Omit it for the standard full-screen presentation.
+    @ViewBuilder
+    func swipingMediaCover(isPresented: Binding<Bool>,
+                           mediaItems: [SwipingMediaItem],
+                           currentIndex: Binding<Int>,
+                           zoomTransition: Namespace.ID? = nil) -> some View {
+        let canPresent = Binding(
+            get: { isPresented.wrappedValue && mediaItems.indices.contains(currentIndex.wrappedValue) },
+            set: { isPresented.wrappedValue = $0 }
+        )
+        let content = environment(\.openMediaThumbnail, { id in
+            guard (zoomTransition == nil || id.namespace == zoomTransition),
+                  mediaItems.indices.contains(id.index) else { return }
+            currentIndex.wrappedValue = id.index
+            isPresented.wrappedValue = true
+        })
+        #if compiler(>=6.0)
+        if #available(iOS 18.0, *), let namespace = zoomTransition {
+            content.modifier(ZoomGallery(isPresented: canPresent, mediaItems: mediaItems,
+                                         currentIndex: currentIndex, namespace: namespace))
+        } else {
+            content.standardGallery(mediaItems, isPresented: canPresent, currentIndex: currentIndex)
+        }
+        #else
+        content.standardGallery(mediaItems, isPresented: canPresent, currentIndex: currentIndex)
+        #endif
+    }
+
+    private func standardGallery(_ mediaItems: [SwipingMediaItem],
+                                 isPresented: Binding<Bool>, currentIndex: Binding<Int>) -> some View {
+        fullScreenCover(isPresented: isPresented, onDismiss: {
+            SwipingMediaViewSettings.shared.isControlsVisible = false
+        }) {
+            SwipingMediaView(mediaItems: mediaItems, isPresented: isPresented,
+                             currentIndex: currentIndex, startingIndex: currentIndex.wrappedValue)
+                .background(BackgroundCleanerView())
+                .ignoresSafeArea()
+        }
+    }
+}
+
+private struct ThumbnailID: Hashable {
+    let namespace: Namespace.ID
+    let index: Int
+}
+
+private struct ActiveThumbnail: EnvironmentKey {
+    static let defaultValue: ThumbnailID? = nil
+}
+
+private struct OpenMediaThumbnail: EnvironmentKey {
+    static let defaultValue: (ThumbnailID) -> Void = { _ in }
+}
+
+private extension EnvironmentValues {
+    var openMediaThumbnail: (ThumbnailID) -> Void {
+        get { self[OpenMediaThumbnail.self] }
+        set { self[OpenMediaThumbnail.self] = newValue }
+    }
+
+    var activeThumbnail: ThumbnailID? {
+        get { self[ActiveThumbnail.self] }
+        set { self[ActiveThumbnail.self] = newValue }
+    }
+}
+
+// Resolve the source in its own window at tap and release time. Scrolling
+// the grid doesn't need to publish a new dictionary of frames on every tick.
+private final class ThumbnailLocation: NSObject {
+    weak var view: UIView?
+}
+
+private struct ThumbnailAnchor: UIViewRepresentable {
+    let location: ThumbnailLocation
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        location.view = view
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        location.view = view
+    }
+}
+
+private struct Thumbnail: Equatable {
+    let location: ThumbnailLocation
+    let image: UIImage?
+    let captureIfNeeded: Bool
+
+    @MainActor
+    var frame: CGRect? {
+        guard let view = location.view, let window = view.window, !view.bounds.isEmpty else { return nil }
+        let rect = view.convert(view.bounds, to: window)
+        return rect.intersects(window.bounds) ? rect : nil
+    }
+
+    /// Read the rendered SwiftUI hierarchy while the selected thumbnail is still visible.
+    /// The presenting controller excludes the full-screen cover and any outgoing overlay.
+    @MainActor
+    func snapshot() -> UIImage? {
+        guard captureIfNeeded, image == nil, frame != nil, let view = location.view else { return nil }
+        var responder: UIResponder? = view
+        while let current = responder, !(current is UIViewController) {
+            responder = current.next
+        }
+        guard let host = (responder as? UIViewController)?.viewIfLoaded else { return nil }
+        let rect = view.convert(view.bounds, to: host)
+        guard !rect.isEmpty else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = host.traitCollection.displayScale
+        var rendered = false
+        let result = UIGraphicsImageRenderer(size: rect.size, format: format).image { context in
+            context.cgContext.translateBy(x: -rect.minX, y: -rect.minY)
+            rendered = host.drawHierarchy(in: host.bounds, afterScreenUpdates: false)
+        }
+        return rendered ? result : nil
+    }
+}
+
+private struct Thumbnails: PreferenceKey {
+    static let defaultValue: [ThumbnailID: Thumbnail] = [:]
+
+    static func reduce(value: inout [ThumbnailID: Thumbnail], nextValue: () -> [ThumbnailID: Thumbnail]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+private struct ThumbnailSource: ViewModifier {
+    let id: ThumbnailID
+    let image: UIImage?
+    let handlesTap: Bool
+    @Environment(\.openMediaThumbnail) private var open
+    @Environment(\.activeThumbnail) private var active
+    @State private var location = ThumbnailLocation()
+
+    func body(content: Content) -> some View {
+        let source = content
+            .opacity(active == id ? 0 : 1)
+            .background(ThumbnailAnchor(location: location))
+            .preference(key: Thumbnails.self, value: [
+                id: Thumbnail(location: location, image: image, captureIfNeeded: handlesTap)
+            ])
+        if handlesTap {
+            Button { open(id) } label: {
+                source.contentShape(Rectangle())
+            }
+            .buttonStyle(PlainButtonStyle())
+        } else {
+            source
+        }
+    }
+}
+
+#if compiler(>=6.0)
+@available(iOS 18.0, *)
+private struct ZoomGallery: ViewModifier {
+    @Binding var isPresented: Bool
+    let mediaItems: [SwipingMediaItem]
+    @Binding var currentIndex: Int
+    let namespace: Namespace.ID
+    @State private var thumbnails: [ThumbnailID: Thumbnail] = [:]
+    @State private var active: ThumbnailID?
+    @State private var snapshot: UIImage?
+    @State private var showingCover = false
+    @State private var overlay: ZoomOverlay?
+    @State private var visible = false
+    @State private var releaseOffset: CGFloat = 0
+    @State private var releaseVelocity: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var selected: ThumbnailID {
+        ThumbnailID(namespace: namespace, index: currentIndex)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.activeThumbnail, showingCover || overlay != nil ? active : nil)
+            .onPreferenceChange(Thumbnails.self) { thumbnails = $0 }
+            .onChange(of: currentIndex) { _, _ in
+                if showingCover && isPresented { prepareThumbnail() }
+            }
+            .fullScreenCover(isPresented: $showingCover, onDismiss: {
+                guard !isPresented else { return }
+                SwipingMediaViewSettings.shared.isControlsVisible = false
+            }) {
+                gallery
+                    .presentationBackground(.clear)
+                    .interactiveDismissDisabled()
+                    .onDidAppear {
+                        guard isPresented, showingCover else { return }
+                        removeOverlay()
+                        if !visible {
+                            withAnimation(.smooth(duration: 0.25)) { visible = true }
+                        }
+                    }
+            }
+            .onChange(of: isPresented, initial: true) { _, presented in
+                if presented {
+                    open()
+                } else if showingCover {
+                    close()
+                } else {
+                    removeOverlay()
+                }
+            }
+            .onDisappear {
+                if !showingCover { removeOverlay() }
+            }
+    }
+
+    private var gallery: some View {
+        GeometryReader { proxy in
+            // Custom thumbnails without a supplied image retain the geometry-only fallback.
+            let bounds = proxy.frame(in: .global)
+            let target = (reduceMotion || overlay != nil ? nil : thumbnails[selected]?.frame) ?? bounds
+            let scale = max(target.width / max(1, bounds.width), target.height / max(1, bounds.height))
+            SwipingMediaView(mediaItems: mediaItems, isPresented: $isPresented,
+                             currentIndex: $currentIndex, startingIndex: currentIndex,
+                             onZoomDismiss: { distance, velocity in
+                                 releaseOffset = distance
+                                 releaseVelocity = velocity
+                                 isPresented = false
+                             })
+                .frame(width: bounds.width, height: bounds.height)
+                .scaleEffect(visible ? 1 : scale)
+                .offset(x: visible ? 0 : target.midX - bounds.midX,
+                        y: visible ? 0 : target.midY - bounds.midY)
+                .opacity(visible ? 1 : 0)
+                .allowsHitTesting(visible)
+        }
+        .ignoresSafeArea()
+    }
+
+    private func prepareThumbnail() {
+        let image = mediaItems.indices.contains(currentIndex) ? mediaItems[currentIndex].image : nil
+        snapshot = reduceMotion ? nil : (image ?? thumbnails[selected]?.snapshot())
+        active = selected
+    }
+
+    private func open() {
+        removeOverlay()
+        releaseOffset = 0
+        releaseVelocity = 0
+        prepareThumbnail()
+        guard !reduceMotion, let preview = ZoomOverlay(thumbnail: thumbnails[selected], snapshot: snapshot) else {
+            visible = false
+            setCoverVisible(true)
+            return
+        }
+
+        overlay = preview
+        preview.animate(opening: true) {
+            guard overlay === preview, isPresented else { return }
+            // Only now let SwiftUI construct the pager. Keep the preview until viewDidAppear.
+            visible = true
+            setCoverVisible(true)
+        }
+    }
+
+    private func close() {
+        removeOverlay()
+        visible = false
+        guard !reduceMotion, let preview = ZoomOverlay(thumbnail: thumbnails[selected],
+                                                       snapshot: active == selected ? snapshot : nil) else {
+            setCoverVisible(false)
+            return
+        }
+
+        // The window owns the return animation. Release the modal and its hit testing now.
+        preview.isUserInteractionEnabled = false
+        overlay = preview
+        setCoverVisible(false)
+        preview.animate(opening: false, offset: releaseOffset, velocity: releaseVelocity) {
+            guard overlay === preview else { return }
+            removeOverlay()
+        }
+    }
+
+    private func removeOverlay() {
+        let previous = overlay
+        overlay = nil
+        previous?.cancel()
+    }
+
+    private func setCoverVisible(_ visible: Bool) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { showingCover = visible }
+    }
+}
+
+/// Only this temporary image and its backdrop participate in the spring.
+@available(iOS 18.0, *)
+private final class ZoomOverlay: UIView {
+    private let photo = UIImageView()
+    private let imageSize: CGSize
+    private let source: CGRect
+
+    init?(thumbnail: Thumbnail?, snapshot: UIImage?) {
+        guard let thumbnail, let image = thumbnail.image ?? snapshot, let source = thumbnail.frame,
+              let window = thumbnail.location.view?.window else { return nil }
+        self.source = source
+        self.imageSize = image.size
+        super.init(frame: window.bounds)
+        photo.image = image
+        photo.contentMode = .scaleAspectFill
+        photo.clipsToBounds = true
+        addSubview(photo)
+        window.addSubview(self)
+    }
+
+    required init?(coder: NSCoder) { return nil }
+
+    func cancel() {
+        photo.layer.removeAllAnimations()
+        layer.removeAllAnimations()
+        removeFromSuperview()
+    }
+
+    func animate(opening: Bool, offset: CGFloat = 0, velocity: CGFloat = 0,
+                 completion: @escaping () -> Void) {
+        let size = imageSize
+        let scale = min(bounds.width / max(1, size.width), bounds.height / max(1, size.height))
+        let full = CGRect(x: bounds.midX - size.width * scale / 2,
+                          y: bounds.midY - size.height * scale / 2 + offset,
+                          width: size.width * scale, height: size.height * scale)
+        let dimming = max(0, 1 - 2 * offset / max(1, bounds.height))
+        photo.frame = opening ? source : full
+        backgroundColor = UIColor.black.withAlphaComponent(opening ? 0 : dimming)
+
+        let travel = source.midY - full.midY
+        let speed = abs(travel) > 1 ? min(6, max(0, velocity / travel)) : 0
+        UIView.animate(withDuration: 0.3, delay: 0, usingSpringWithDamping: 0.8,
+                       initialSpringVelocity: opening ? 2 : speed,
+                       options: opening ? .curveEaseInOut : .curveEaseOut) {
+            self.backgroundColor = UIColor.black.withAlphaComponent(opening ? 1 : 0)
+            self.photo.frame = opening ? full : self.source
+        } completion: { _ in
+            completion()
+        }
+    }
+}
+#endif
