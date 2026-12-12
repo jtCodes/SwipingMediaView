@@ -186,8 +186,7 @@ private struct ZoomGallery: ViewModifier {
     @State private var showingCover = false
     @State private var overlay: ZoomOverlay?
     @State private var visible = false
-    @State private var releaseOffset: CGFloat = 0
-    @State private var releaseVelocity: CGFloat = 0
+    @State private var release: ZoomRelease?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var selected: ThumbnailID {
@@ -239,9 +238,8 @@ private struct ZoomGallery: ViewModifier {
                                  let id = ThumbnailID(namespace: namespace, index: index)
                                  return thumbnails[id]?.image ?? (active == id ? snapshot : nil)
                              },
-                             onZoomDismiss: { distance, velocity in
-                                 releaseOffset = distance
-                                 releaseVelocity = velocity
+                             onZoomDismiss: { drag in
+                                 release = drag
                                  isPresented = false
                              })
                 .modifier(MediaOverlayHost())
@@ -263,8 +261,7 @@ private struct ZoomGallery: ViewModifier {
 
     private func open() {
         removeOverlay()
-        releaseOffset = 0
-        releaseVelocity = 0
+        release = nil
         prepareThumbnail()
         guard !reduceMotion, let preview = ZoomOverlay(thumbnail: thumbnails[selected], snapshot: snapshot) else {
             visible = false
@@ -284,6 +281,8 @@ private struct ZoomGallery: ViewModifier {
     private func close() {
         removeOverlay()
         visible = false
+        let drag = release
+        release = nil
         guard !reduceMotion, let preview = ZoomOverlay(thumbnail: thumbnails[selected],
                                                        snapshot: active == selected ? snapshot : nil) else {
             setCoverVisible(false)
@@ -294,9 +293,16 @@ private struct ZoomGallery: ViewModifier {
         preview.isUserInteractionEnabled = false
         overlay = preview
         setCoverVisible(false)
-        preview.animate(opening: false, offset: releaseOffset, velocity: releaseVelocity) {
+        preview.animate(opening: false, release: drag) {
             guard overlay === preview else { return }
-            removeOverlay()
+            // Restore the SwiftUI cell under the preview before removing it from the window.
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            transaction.addAnimationCompletion(criteria: .removed) {
+                guard overlay === preview else { return }
+                removeOverlay()
+            }
+            withTransaction(transaction) { active = nil }
         }
     }
 
@@ -313,7 +319,7 @@ private struct ZoomGallery: ViewModifier {
     }
 }
 
-/// Only this temporary image and its backdrop participate in the spring.
+/// The image springs independently of the backdrop fade.
 @available(iOS 18.0, *)
 private final class ZoomOverlay: UIView {
     private let photo = UIImageView()
@@ -341,23 +347,38 @@ private final class ZoomOverlay: UIView {
         removeFromSuperview()
     }
 
-    func animate(opening: Bool, offset: CGFloat = 0, velocity: CGFloat = 0,
+    func animate(opening: Bool, release: ZoomRelease? = nil,
                  completion: @escaping () -> Void) {
+        let offset = release?.offset ?? 0
+        let velocity = release?.velocity ?? 0
         let size = imageSize
         let scale = min(bounds.width / max(1, size.width), bounds.height / max(1, size.height))
         let full = CGRect(x: bounds.midX - size.width * scale / 2,
                           y: bounds.midY - size.height * scale / 2 + offset,
                           width: size.width * scale, height: size.height * scale)
-        let dimming = max(0, 1 - 2 * offset / max(1, bounds.height))
         photo.frame = opening ? source : full
-        backgroundColor = UIColor.black.withAlphaComponent(opening ? 0 : dimming)
+
+        // Reparent the drag backdrop without changing its alpha. Two translucent
+        // black layers would briefly darken the gallery while the cover exits.
+        let backdrop = release?.backdrop ?? UIView()
+        if release == nil {
+            backdrop.backgroundColor = .black
+            backdrop.alpha = opening ? 0 : 1
+        }
+        backdrop.frame = bounds
+        insertSubview(backdrop, belowSubview: photo)
+        if !opening {
+            UIView.animate(withDuration: 0.2, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                backdrop.alpha = 0
+            }
+        }
 
         let travel = source.midY - full.midY
         let speed = abs(travel) > 1 ? min(6, max(0, velocity / travel)) : 0
         UIView.animate(withDuration: 0.3, delay: 0, usingSpringWithDamping: 0.8,
                        initialSpringVelocity: opening ? 2 : speed,
                        options: opening ? .curveEaseInOut : .curveEaseOut) {
-            self.backgroundColor = UIColor.black.withAlphaComponent(opening ? 1 : 0)
+            if opening { backdrop.alpha = 1 }
             self.photo.frame = opening ? full : self.source
         } completion: { _ in
             completion()

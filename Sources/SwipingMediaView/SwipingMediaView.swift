@@ -44,7 +44,7 @@ public struct SwipingMediaView: UIViewControllerRepresentable {
          currentIndex: Binding<Int>,
          startingIndex: Int,
          previewImage: @escaping (Int) -> UIImage? = { _ in nil },
-         onZoomDismiss: ((CGFloat, CGFloat) -> Void)?) {
+         onZoomDismiss: ((ZoomRelease) -> Void)?) {
         self._currentIndex = currentIndex
         self.pageCount = mediaItems.count
         self.makePage = { index in
@@ -312,7 +312,7 @@ public struct SwipingMediaItemView: View {
     @Binding var isPresented: Bool
     var mediaItem: SwipingMediaItem
     var previewImage: UIImage?
-    var onZoomDismiss: ((CGFloat, CGFloat) -> Void)?
+    var onZoomDismiss: ((ZoomRelease) -> Void)?
     
     @available(*, deprecated, message: "shouldShowDownloadButton is now controlled by SwipingMediaItem")
     public init(mediaItem: SwipingMediaItem,
@@ -355,8 +355,10 @@ public struct SwipingMediaItemView: View {
 
     public var body: some View {
         ZStack {
-            Color.black.opacity(1 - yOffset)
-                .ignoresSafeArea(.all)
+            if onZoomDismiss == nil {
+                Color.black.opacity(1 - yOffset)
+                    .ignoresSafeArea(.all)
+            }
             DraggableView(yOffset: $yOffset,
                           isPresented: $isPresented,
                           onZoomDismiss: onZoomDismiss) {
@@ -758,16 +760,23 @@ struct ZoomableScrollView<Content: View>: UIViewRepresentable {
     }
 }
 
+/// The return animation takes ownership of the live backdrop at finger-up.
+struct ZoomRelease {
+    let offset: CGFloat
+    let velocity: CGFloat
+    let backdrop: UIView
+}
+
 struct DraggableView<Content: View>: UIViewRepresentable {
     @Binding var isPresented: Bool
     @Binding var yOffset: CGFloat
     private var content: Content
-    private let onZoomDismiss: ((CGFloat, CGFloat) -> Void)?
+    private let onZoomDismiss: ((ZoomRelease) -> Void)?
     let uiView = UIView()
     
     init(yOffset: Binding<CGFloat>,
          isPresented: Binding<Bool>,
-         onZoomDismiss: ((CGFloat, CGFloat) -> Void)?,
+         onZoomDismiss: ((ZoomRelease) -> Void)?,
          @ViewBuilder content: () -> Content) {
         self._yOffset = yOffset
         self._isPresented = isPresented
@@ -781,6 +790,15 @@ struct DraggableView<Content: View>: UIViewRepresentable {
         panGesture.maximumNumberOfTouches = 1
         panGesture.delegate = context.coordinator
         uiView.addGestureRecognizer(panGesture)
+
+        if onZoomDismiss != nil {
+            let backdrop = context.coordinator.backdrop
+            backdrop.frame = uiView.bounds
+            backdrop.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            backdrop.backgroundColor = .black
+            backdrop.isUserInteractionEnabled = false
+            uiView.addSubview(backdrop)
+        }
 
         let hostedView = context.coordinator.hostingController.view!
         hostedView.translatesAutoresizingMaskIntoConstraints = true
@@ -808,6 +826,7 @@ struct DraggableView<Content: View>: UIViewRepresentable {
     
     class Coordinator: NSObject, UIGestureRecognizerDelegate {
         private var initialCenter: CGPoint = .zero
+        lazy var backdrop = UIView()
         var parent: DraggableView
         var hostingController: UIHostingController<Content>
         
@@ -826,12 +845,16 @@ struct DraggableView<Content: View>: UIViewRepresentable {
             switch gesture.state {
             case .began:
                 initialCenter = media.center
+                if parent.onZoomDismiss != nil { backdrop.layer.removeAllAnimations() }
             case .changed:
                 media.center.y = initialCenter.y + distance
-                parent.yOffset = min(1, progress * 2)
+                let fade = min(1, progress * 2)
+                parent.yOffset = fade
+                if parent.onZoomDismiss != nil { backdrop.alpha = 1 - fade }
             case .ended where progress > 0.1 && parent.onZoomDismiss != nil:
-                // The thumbnail animation continues from the finger's release point.
-                parent.onZoomDismiss?(distance, gesture.velocity(in: container).y)
+                parent.onZoomDismiss?(ZoomRelease(offset: media.center.y - initialCenter.y,
+                                                  velocity: gesture.velocity(in: container).y,
+                                                  backdrop: backdrop))
             case .ended, .cancelled, .failed:
                 let dismiss = gesture.state == .ended && progress > 0.1
                 let target = dismiss ? container.bounds.height * 2 : initialCenter.y
@@ -841,6 +864,7 @@ struct DraggableView<Content: View>: UIViewRepresentable {
                 UIView.animate(withDuration: 0.2, delay: 0, usingSpringWithDamping: 0.8,
                                initialSpringVelocity: 0, options: .beginFromCurrentState) {
                     media.center.y = target
+                    if self.parent.onZoomDismiss != nil { self.backdrop.alpha = 1 }
                 } completion: { _ in
                     if dismiss { self.parent.isPresented = false }
                 }
