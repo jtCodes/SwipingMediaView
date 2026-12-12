@@ -354,7 +354,6 @@ public struct SwipingMediaItemViewControlsView: View {
                         isPresented = false
                     } label: {
                         Image(systemName: "x.circle.fill")
-                            .foregroundColor(Color.gray)
                             .font(.system(size: 24))
                             .padding(5)
                     }
@@ -380,7 +379,6 @@ public struct SwipingMediaItemViewControlsView: View {
                             }
                         } label: {
                             Image(systemName: isImageSaved ? "tray.and.arrow.down.fill" : "tray.and.arrow.down")
-                                .foregroundColor(Color.gray)
                                 .font(.system(size: 18))
                                 .padding(5)
                         }
@@ -392,7 +390,22 @@ public struct SwipingMediaItemViewControlsView: View {
                 .padding(.bottom, 15)
             }
             .frame(maxWidth: .infinity)
-            .background(BackgroundBlurView(blurStyle: .systemUltraThinMaterialDark))
+            .buttonStyle(PlainButtonStyle())
+            .foregroundColor(.white)
+            .background(
+                LinearGradient(
+                    gradient: Gradient(stops: [
+                        .init(color: .black.opacity(0.76), location: 0),
+                        .init(color: .black.opacity(0.60), location: 0.45),
+                        .init(color: .black.opacity(0.14), location: 0.82),
+                        .init(color: .black.opacity(0), location: 1)
+                    ]),
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .padding(.bottom, -72)
+                .allowsHitTesting(false)
+            )
             Spacer()
         }
     }
@@ -614,21 +627,6 @@ public struct BackgroundCleanerView: UIViewRepresentable {
     }
     
     public func updateUIView(_ uiView: UIView, context: Context) {}
-}
-
-struct BackgroundBlurView: UIViewRepresentable {
-    var blurStyle: UIBlurEffect.Style
-    
-    func makeUIView(context: Context) -> UIView {
-        let view = UIVisualEffectView(effect: UIBlurEffect(style: blurStyle))
-        view.autoresizingMask = [.flexibleHeight]
-        //        DispatchQueue.main.async {
-        //            view.superview?.superview?.backgroundColor = .clear
-        //        }
-        return view
-    }
-    
-    func updateUIView(_ uiView: UIView, context: Context) {}
 }
 
 class ImageSaver: NSObject {
