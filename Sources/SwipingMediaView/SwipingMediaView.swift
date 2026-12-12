@@ -304,6 +304,7 @@ public struct SwipingMediaItem {
 public struct SwipingMediaItemView: View {
     @Environment(\.mediaPageContext) private var page
     @State private var standaloneControlsVisible = false
+    @State private var loadedImageSize: CGSize?
     
     @State var yOffset: CGFloat = 0
     @State var isPlaying: Bool = true
@@ -344,6 +345,14 @@ public struct SwipingMediaItemView: View {
         return ImageCache.default.retrieveImageInMemoryCache(forKey: url.absoluteString)
     }
 
+    private func toggleControls() {
+        if let page = page {
+            page.controls.toggle(at: page.index)
+        } else {
+            withAnimation(.spring()) { standaloneControlsVisible.toggle() }
+        }
+    }
+
     public var body: some View {
         ZStack {
             Color.black.opacity(1 - yOffset)
@@ -352,14 +361,23 @@ public struct SwipingMediaItemView: View {
                           isPresented: $isPresented,
                           onZoomDismiss: onZoomDismiss) {
                 
-                if mediaItem.type == .image {
-                    ZoomableScrollView {
-                        if let image = mediaItem.image {
+                if mediaItem.type != .video {
+                    ZoomableScrollView(imageSize: loadedImageSize ?? mediaItem.image?.size,
+                                       onSingleTap: toggleControls) {
+                        if mediaItem.type == .gif {
+                            AnimatedImage(url: mediaItem.url)
+                                .placeholder { loadingPlaceholder }
+                                .onSuccess { image, _, _ in loadedImageSize = image.size }
+                                .onFailure { _ in isLoadingError = true }
+                                .resizable()
+                                .scaledToFit()
+                        } else if let image = mediaItem.image {
                             Image(uiImage: image).resizable().scaledToFit()
                         } else {
                             KFImage(mediaItem.url)
                                 .cancelOnDisappear(true)
                                 .placeholder { loadingPlaceholder }
+                                .onSuccess { loadedImageSize = $0.image.size }
                                 .onFailure { e in
                                     isLoadingError = true
                                     print("Error \(e)")
@@ -368,14 +386,6 @@ public struct SwipingMediaItemView: View {
                                 .scaledToFit()
                         }
                     }
-                } else if mediaItem.type == .gif {
-                    AnimatedImage(url: mediaItem.url)
-                        .placeholder { loadingPlaceholder }
-                        .onFailure() {_ in
-                            isLoadingError = true
-                        }
-                        .resizable()
-                        .scaledToFit()
                 } else if let url = mediaItem.url {
                     Video(url: url)
                         .isPlaying($isPlaying)
@@ -383,15 +393,6 @@ public struct SwipingMediaItemView: View {
                         .playbackControls(true)
                         .isMuted(false)
                 }
-            }
-            .if(mediaItem.type != .video) { view in
-                view.simultaneousGesture(TapGesture().onEnded {
-                    if let page = page {
-                        page.controls.toggle(at: page.index)
-                    } else {
-                        withAnimation(.spring()) { standaloneControlsVisible.toggle() }
-                    }
-                })
             }
 
             if page == nil {
@@ -652,9 +653,13 @@ public struct SwipingMediaItemViewControlsView: View {
 }
 
 struct ZoomableScrollView<Content: View>: UIViewRepresentable {
-    private var content: Content
+    private let imageSize: CGSize?
+    private let onSingleTap: () -> Void
+    private let content: Content
     
-    init(@ViewBuilder content: () -> Content) {
+    init(imageSize: CGSize?, onSingleTap: @escaping () -> Void, @ViewBuilder content: () -> Content) {
+        self.imageSize = imageSize
+        self.onSingleTap = onSingleTap
         self.content = content()
     }
     
@@ -666,6 +671,17 @@ struct ZoomableScrollView<Content: View>: UIViewRepresentable {
         scrollView.minimumZoomScale = 1
         scrollView.bouncesZoom = true
         scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator,
+                                               action: #selector(Coordinator.doubleTapped(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        let singleTap = UITapGestureRecognizer(target: context.coordinator,
+                                               action: #selector(Coordinator.singleTapped))
+        singleTap.require(toFail: doubleTap)
+        scrollView.addGestureRecognizer(doubleTap)
+        scrollView.addGestureRecognizer(singleTap)
         
         // create a UIHostingController to hold our SwiftUI content
         let hostedView = context.coordinator.hostingController.view!
@@ -678,11 +694,13 @@ struct ZoomableScrollView<Content: View>: UIViewRepresentable {
     }
     
     func makeCoordinator() -> Coordinator {
-        return Coordinator(hostingController: UIHostingController(rootView: self.content,
-                                                                  ignoreSafeArea: true))
+        Coordinator(parent: self)
     }
     
     func updateUIView(_ uiView: UIScrollView, context: Context) {
+        let sizeChanged = context.coordinator.parent.imageSize != imageSize
+        context.coordinator.parent = self
+        if sizeChanged { context.coordinator.updateInsets(uiView) }
         // update the hosting controller's SwiftUI content
         context.coordinator.hostingController.view.backgroundColor = .clear
         context.coordinator.hostingController.rootView = self.content
@@ -692,10 +710,46 @@ struct ZoomableScrollView<Content: View>: UIViewRepresentable {
     // MARK: - Coordinator
     
     class Coordinator: NSObject, UIScrollViewDelegate {
-        var hostingController: UIHostingController<Content>
-        
-        init(hostingController: UIHostingController<Content>) {
-            self.hostingController = hostingController
+        var parent: ZoomableScrollView
+        let hostingController: UIHostingController<Content>
+
+        init(parent: ZoomableScrollView) {
+            self.parent = parent
+            self.hostingController = UIHostingController(rootView: parent.content, ignoreSafeArea: true)
+        }
+
+        @objc func singleTapped() {
+            parent.onSingleTap()
+        }
+
+        @objc func doubleTapped(_ gesture: UITapGestureRecognizer) {
+            guard let scrollView = gesture.view as? UIScrollView else { return }
+            let animated = !UIAccessibility.isReduceMotionEnabled
+            if scrollView.zoomScale > scrollView.minimumZoomScale {
+                scrollView.setZoomScale(scrollView.minimumZoomScale, animated: animated)
+            } else {
+                let bounds = hostingController.view.bounds
+                let centerHalf = bounds.insetBy(dx: bounds.width / 4, dy: bounds.height / 4)
+                scrollView.zoom(to: centerHalf, animated: animated)
+            }
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            updateInsets(scrollView)
+        }
+
+        // Exclude the scaled-to-fit image's empty margins from the pan range.
+        func updateInsets(_ scrollView: UIScrollView) {
+            guard scrollView.zoomScale > scrollView.minimumZoomScale,
+                  let image = parent.imageSize, image.width > 0, image.height > 0 else {
+                scrollView.contentInset = .zero
+                return
+            }
+            let content = scrollView.contentSize
+            let fit = min(content.width / image.width, content.height / image.height)
+            let x = (max(scrollView.bounds.width, image.width * fit) - content.width) / 2
+            let y = (max(scrollView.bounds.height, image.height * fit) - content.height) / 2
+            scrollView.contentInset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
         }
         
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -724,6 +778,7 @@ struct DraggableView<Content: View>: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
         let panGesture = UIPanGestureRecognizer(target: context.coordinator,
                                                 action: #selector(context.coordinator.didDrag(gesture:)))
+        panGesture.maximumNumberOfTouches = 1
         panGesture.delegate = context.coordinator
         uiView.addGestureRecognizer(panGesture)
 
@@ -792,6 +847,18 @@ struct DraggableView<Content: View>: UIViewRepresentable {
             default:
                 break
             }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            // While zoomed, a downward drag should pan the image, not dismiss the viewer.
+            var view = touch.view
+            while let current = view, current !== gestureRecognizer.view {
+                if let scroll = current as? UIScrollView, scroll.zoomScale > scroll.minimumZoomScale {
+                    return false
+                }
+                view = current.superview
+            }
+            return true
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
