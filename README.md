@@ -6,7 +6,7 @@ Tap a thumbnail to go full screen. Swipe through photos, GIFs, and videos.
 Double-tap a photo or GIF to zoom to 2×, or pinch to choose the zoom level.
 Double-tap again to reset, then drag down to return to your row or grid.
 
-![Swiping between media and dragging to dismiss](https://user-images.githubusercontent.com/23707104/189515150-98464eb3-def0-4214-beea-ed9105a13a20.gif)
+<img width="320" height="694" alt="swiping-media-github" src="https://github.com/user-attachments/assets/60b82bae-0a50-41ff-94fa-28d408a5e576" />
 
 ## Quick start with SwipingMediaGallery
 
